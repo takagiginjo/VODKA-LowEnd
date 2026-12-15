@@ -1,0 +1,75 @@
+name: VODKA 0.7.5 CPU Enhanced
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/cpu075.yml'
+      - 'apply_cpu_patch.py'
+      - 'Build-CPU075.ps1'
+      - 'CPU-Test.ps1'
+  workflow_dispatch:
+    inputs:
+      target_cpu:
+        description: Runtime CPU target
+        type: choice
+        options: [skylake, x86-64-v3]
+        default: skylake
+permissions:
+  contents: read
+concurrency:
+  group: vodka-cpu-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: powershell
+    env:
+      CPU_TARGET: ${{ inputs.target_cpu || 'skylake' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pnpm and locate DXC
+        run: |
+          npm install --global pnpm@11.21.0
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm install failed' }
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $dxc = Get-ChildItem -LiteralPath $kits -Directory -ErrorAction SilentlyContinue |
+            Where-Object Name -Match '^\d+\.\d+\.\d+\.\d+$' |
+            Sort-Object { [version]$_.Name } -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+            Select-Object -First 1
+          if (-not $dxc) {
+            $cmd = Get-Command dxc.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cmd) { $dxc = $cmd.Source }
+          }
+          if (-not $dxc) { throw 'DXC unavailable on runner' }
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Clone v0.7.5, patch, test and build portable runtime
+        run: |
+          .\Build-CPU075.ps1 -TargetCpu $env:CPU_TARGET
+      - name: Stage portable runtime and CPU profile
+        run: |
+          $zip = '.\vodka-0.7.5-cpu\dist\vodka-win64.zip'
+          if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) { throw 'Expected portable runtime missing' }
+          New-Item -ItemType Directory -Path '.\artifact' -Force | Out-Null
+          Copy-Item -LiteralPath $zip -Destination '.\artifact\vodka-win64.zip'
+          Copy-Item -LiteralPath '.\CPU-Test.ps1' -Destination '.\artifact\CPU-Test.ps1'
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          "$hash  vodka-win64.zip" | Set-Content -Encoding ascii '.\artifact\SHA256.txt'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VODKA-0.7.5-CPU-Enhanced-${{ env.CPU_TARGET }}
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 14
